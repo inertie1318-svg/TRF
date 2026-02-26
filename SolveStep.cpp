@@ -10,22 +10,19 @@
 #include <limits>
 
 // =============================================================================
-// Conceptual difference vs the J-based version
+// Design: J and f as direct inputs
 // =============================================================================
 //
-//  J-based version:         A = J'J  via SVD of J  (m x n)
-//    eigenvalues of J'J  =  s_i^2   (squared singular values of J)
-//    eigenvectors of J'J =  V       (right singular vectors of J)
-//    projected gradient  =  uf = U'f,   then  Qg = V'(J'f) = V'g
+//  The normal equations  A = J'J,  g = J'f  are formed internally so that:
+//    - m (number of residuals) is known → exact scipy full-rank threshold
+//    - the caller never has to form J'J explicitly
 //
-//  This version:            A and g supplied directly  (n x n system)
-//    A = Q * diag(lambda) * Q'   via symmetric eigendecomposition
-//    eigenvalues  lambda_i  (ascending, may be negative for ill-posed problems)
-//    eigenvectors Q stored column-wise in 'a' after nag_dsyev call
-//    projected gradient  Qg[i] = Q[:,i]' * g
+//  Factorization:  A = J'J = Q * diag(lam) * Q'  via nag_dsyev (f08fac)
+//    eigenvalues  lam[i] = s_i^2  (squared singular values of J), ascending
+//    eigenvectors Q[:,j] stored as columns in 'a' after the call
+//    projected gradient  Qg[j] = Q[:,j]' * g  =  Q[:,j]' * J'f
 //
-//  The secular equation and Newton loop are IDENTICAL in both versions.
-//  Only the factorization step changes.
+//  Secular equation and Newton loop are identical to scipy common.py.
 //
 // =============================================================================
 
@@ -75,19 +72,19 @@ static void phi_and_derivative(
 // =============================================================================
 // solve_lsq_trust_region_normal_eq
 //
-//  Solves  (A + alpha*I) p = -g   subject to  ||p|| <= Delta
-//  where   A = J'J  (n x n, symmetric PSD),  g = J'f  (length n).
-//
-//  Uses eigendecomposition  A = Q * diag(lam) * Q'  via nag_dsyev (f08fac),
-//  then finds alpha via Newton iterations on the secular equation
+//  Solves  (J'J + alpha*I) p = -J'f   subject to  ||p|| <= Delta
+//  by forming the normal equations internally from J (m x n) and f (length m),
+//  then using eigendecomposition  J'J = Q * diag(lam) * Q'  via nag_dsyev (f08fac)
+//  and finding alpha via Newton iterations on the secular equation
 //    phi(alpha) = ||p(alpha)|| - Delta = 0
 //  exactly as in scipy common.py, More (1977).
 //
 //  Inputs
 //  ------
-//  n          : number of variables
-//  A_in       : J'J, n x n symmetric, row-major (upper triangle used)
-//  g          : J'f, length n
+//  m          : number of residuals  (rows of J)
+//  n          : number of variables  (cols of J)
+//  J          : Jacobian, m x n, row-major  (length m*n)
+//  f          : residual vector, length m
 //  Delta      : trust-region radius  (> 0)
 //  rtol       : convergence tol  (|phi| < rtol * Delta)
 //  max_iter   : max Newton iterations
@@ -96,14 +93,33 @@ static void phi_and_derivative(
 //  Returns TRStepResult { p, alpha, n_iter }
 // =============================================================================
 TRStepResult solve_lsq_trust_region_normal_eq(
+        int                         m,
         int                         n,
-        const std::vector<double>&  A_in,
-        const std::vector<double>&  g,
+        const std::vector<double>&  J,
+        const std::vector<double>&  f,
         double                      Delta,
         double                      rtol       = 0.01,
         int                         max_iter   = 10,
         double                      init_alpha = 0.0)
 {
+    // ── 0. Form normal equations:  A = J'J  (n x n),  g = J'f  (n) ───────────
+    //
+    //  A[i,j] = sum_k  J[k,i] * J[k,j]   (J is m x n row-major: J[k,i] = J[k*n+i])
+    //  g[i]   = sum_k  J[k,i] * f[k]
+    //
+    //  Only the upper triangle of A is filled (Nag_Upper used below).
+
+    std::vector<double> A_in(n * n, 0.0);
+    std::vector<double> g(n, 0.0);
+
+    for (int k = 0; k < m; ++k) {
+        for (int i = 0; i < n; ++i) {
+            g[i] += J[k*n + i] * f[k];
+            for (int j = i; j < n; ++j)                   // upper triangle only
+                A_in[i*n + j] += J[k*n + i] * J[k*n + j];
+        }
+    }
+
     // ── 1. Eigendecomposition  A = Q * diag(lam) * Q' ─────────────────────────
     //
     //  nag_dsyev (f08fac) — NAG 26.1 C interface:
@@ -208,8 +224,12 @@ TRStepResult solve_lsq_trust_region_normal_eq(
     //  return it immediately.
 
     const double EPS       = std::numeric_limits<double>::epsilon();
-    const double threshold = EPS * std::abs(lam[n-1]);   // relative to largest eigenvalue
-    const bool   pos_def   = (lam[0] > threshold);       // all eigenvalues positive
+    // Exact scipy threshold: lam[i] = s_i^2, so lam[n-1] = s_max^2
+    // scipy full_rank: s[k-1] > EPS * m * s[0]
+    // equivalently:    lam[0]  > EPS^2 * m^2 * lam[n-1]  (both sides squared)
+    const double threshold = EPS * EPS * static_cast<double>(m) * static_cast<double>(m)
+                             * std::abs(lam[n-1]);
+    const bool   pos_def   = (lam[0] > threshold);
 
     if (pos_def) {
         auto p_newton = make_p(0.0);
@@ -283,22 +303,19 @@ TRStepResult solve_lsq_trust_region_normal_eq(
 // =============================================================================
 int main()
 {
-    // Original problem:  J (3x2), f (3x1)
-    // J = [[1, 0], [0, 2], [1, 1]],  f = [1, 1, 1]
-    //
-    // A = J'J = [[2, 1], [1, 5]]
-    // g = J'f = [2, 3]
-    // Delta = 0.5
+    // J = [[1, 0],
+    //      [0, 2],
+    //      [1, 1]],   f = [1, 1, 1],   Delta = 0.5
 
-    const int n = 2;
+    const int m = 3, n = 2;
 
-    // A = J'J, upper triangle (row-major, nag_dsyev uses Nag_Upper)
-    std::vector<double> A = { 2.0, 1.0,
-                               1.0, 5.0 };
-    std::vector<double> g = { 2.0, 3.0 };
+    std::vector<double> J = { 1.0, 0.0,
+                               0.0, 2.0,
+                               1.0, 1.0 };
+    std::vector<double> f = { 1.0, 1.0, 1.0 };
     double Delta = 0.5;
 
-    TRStepResult res = solve_lsq_trust_region_normal_eq(n, A, g, Delta);
+    TRStepResult res = solve_lsq_trust_region_normal_eq(m, n, J, f, Delta);
 
     std::cout << "Step p:   ";
     for (double pi : res.p) std::cout << pi << "  ";
@@ -312,8 +329,17 @@ int main()
               << "\n||p||:    " << norm
               << "  (Delta = " << Delta << ")\n";
 
-    // Verify: (A + alpha*I) p ~ -g
-    std::cout << "\nResidual (A + alpha*I)p + g:\n";
+    // Verify: (J'J + alpha*I) p ~ -J'f
+    // Recompute A and g for the check
+    std::vector<double> A(n * n, 0.0), g(n, 0.0);
+    for (int k = 0; k < m; ++k)
+        for (int i = 0; i < n; ++i) {
+            g[i] += J[k*n+i] * f[k];
+            for (int j = 0; j < n; ++j)
+                A[i*n+j] += J[k*n+i] * J[k*n+j];
+        }
+
+    std::cout << "\nResidual (J'J + alpha*I)p + J'f:\n";
     for (int i = 0; i < n; ++i) {
         double r = g[i];
         for (int j = 0; j < n; ++j)
